@@ -6,6 +6,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.init import constant_, xavier_uniform_
 
 from ultralytics.utils.tal import TORCH_1_10, dist2bbox, dist2rbox, make_anchors
@@ -15,7 +16,7 @@ from .conv import Conv, DWConv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init
 
-__all__ = "Detect", "Segment", "Pose", "Classify", "OBB", "RTDETRDecoder", "v10Detect"
+__all__ = "Detect", "Segment", "Pose", "Classify", "OBB", "RTDETRDecoder", "v10Detect", "DyHeadDetect"
 
 
 class Detect(nn.Module):
@@ -622,3 +623,189 @@ class v10Detect(Detect):
             for x in ch
         )
         self.one2one_cv3 = copy.deepcopy(self.cv3)
+
+
+class DyHeadDetect(nn.Module):
+    """Dynamic Head detection module integrating scale-aware, spatial-aware, and task-aware attention.
+
+    Based on "Dynamic Head: Unifying Object Detection Heads with Attentions" (CVPR 2021).
+    https://arxiv.org/abs/2106.08322
+
+    Refines multi-scale feature pyramid through stacked attention blocks before standard YOLO detection.
+    """
+
+    dynamic = False
+    export = False
+    format = None
+    end2end = False
+    max_det = 300
+    shape = None
+    anchors = torch.empty(0)
+    strides = torch.empty(0)
+    legacy = False
+
+    def __init__(self, nc=80, ch=(), num_blocks=1):
+        """Initialize DyHeadDetect with number of classes, channel tuple, and DyHead block count."""
+        super().__init__()
+        self.nc = nc
+        self.nl = len(ch)
+        self.reg_max = 16
+        self.no = nc + self.reg_max * 4
+        self.stride = torch.zeros(self.nl)
+
+        inner_ch = max(ch[0] // 4, 64)
+
+        # DyHead attention blocks
+        self.dyhead_blocks = nn.ModuleList([_DyHeadBlock(ch, inner_ch) for _ in range(num_blocks)])
+
+        # Standard YOLO detection branches (cv2 for box, cv3 for class)
+        c2, c3 = max((16, ch[0] // 4, self.reg_max * 4)), max(ch[0], min(self.nc, 100))
+        self.cv2 = nn.ModuleList(
+            nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
+        )
+        self.cv3 = nn.ModuleList(
+            nn.Sequential(
+                nn.Sequential(DWConv(x, x, 3), Conv(x, c3, 1)),
+                nn.Sequential(DWConv(c3, c3, 3), Conv(c3, c3, 1)),
+                nn.Conv2d(c3, self.nc, 1),
+            )
+            for x in ch
+        )
+        self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
+
+    def forward(self, x):
+        """Apply DyHead attention then standard YOLO detection on multi-scale features."""
+        for block in self.dyhead_blocks:
+            x = block(x)
+
+        for i in range(self.nl):
+            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+        if self.training:
+            return x
+        y = self._inference(x)
+        return y if self.export else (y, x)
+
+    def _inference(self, x):
+        """Decode predicted bounding boxes and class probabilities from multi-level feature maps."""
+        shape = x[0].shape
+        x_cat = torch.cat([xi.view(shape[0], self.no, -1) for xi in x], 2)
+        if self.format != "imx" and (self.dynamic or self.shape != shape):
+            self.anchors, self.strides = (x.transpose(0, 1) for x in make_anchors(x, self.stride, 0.5))
+            self.shape = shape
+
+        if self.export and self.format in {"saved_model", "pb", "tflite", "edgetpu", "tfjs"}:
+            box = x_cat[:, : self.reg_max * 4]
+            cls = x_cat[:, self.reg_max * 4 :]
+        else:
+            box, cls = x_cat.split((self.reg_max * 4, self.nc), 1)
+
+        if self.export and self.format in {"tflite", "edgetpu"}:
+            grid_h, grid_w = shape[2], shape[3]
+            grid_size = torch.tensor([grid_w, grid_h, grid_w, grid_h], device=box.device).reshape(1, 4, 1)
+            norm = self.strides / (self.stride[0] * grid_size)
+            dbox = self.decode_bboxes(self.dfl(box) * norm, self.anchors.unsqueeze(0) * norm[:, :2])
+        else:
+            dbox = self.decode_bboxes(self.dfl(box), self.anchors.unsqueeze(0)) * self.strides
+
+        return torch.cat((dbox, cls.sigmoid()), 1)
+
+    def bias_init(self):
+        """Initialize biases of the DyHeadDetect module, requires stride availability."""
+        m = self
+        for a, b, s in zip(m.cv2, m.cv3, m.stride):
+            a[-1].bias.data[:] = 1.0  # box
+            b[-1].bias.data[: m.nc] = math.log(5 / m.nc / (640 / s) ** 2)
+
+    def decode_bboxes(self, bboxes, anchors, xywh=True):
+        """Decode bounding boxes from predictions."""
+        return dist2bbox(bboxes, anchors, xywh=xywh, dim=1)
+
+    @staticmethod
+    def postprocess(preds, max_det, nc=80):
+        """Post-process YOLO model predictions."""
+        batch_size, anchors, _ = preds.shape
+        boxes, scores = preds.split([4, nc], dim=-1)
+        index = scores.amax(dim=-1).topk(min(max_det, anchors))[1].unsqueeze(-1)
+        boxes = boxes.gather(dim=1, index=index.repeat(1, 1, 4))
+        scores = scores.gather(dim=1, index=index.repeat(1, 1, nc))
+        scores, index = scores.flatten(1).topk(min(max_det, anchors))
+        i = torch.arange(batch_size)[..., None]
+        return torch.cat([boxes[i, index // nc], scores[..., None], (index % nc)[..., None].float()], dim=-1)
+
+
+class _DyHeadBlock(nn.Module):
+    """Single Dynamic Head attention block with scale-aware, spatial-aware, and task-aware attention.
+
+    Args:
+        ch (tuple): Input channels for each feature level, e.g. (256, 512, 1024).
+        inner_ch (int): Inner channel dimension for shared scale-aware attention.
+    """
+
+    def __init__(self, ch, inner_ch=64):
+        super().__init__()
+        self.nl = len(ch)
+
+        # ---- Scale-aware attention (cross-level fusion) ----
+        self.scale_conv = nn.Sequential(
+            nn.Conv2d(inner_ch, inner_ch, 1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(inner_ch, inner_ch, 1, bias=False),
+            nn.Hardsigmoid(),
+        )
+
+        # Project each level's channels to a shared inner_ch for scale attention
+        self.scale_input_proj = nn.ModuleList(
+            nn.Sequential(nn.Conv2d(c, inner_ch, 1, bias=False), nn.BatchNorm2d(inner_ch)) for c in ch
+        )
+        self.scale_output_proj = nn.ModuleList(
+            nn.Sequential(nn.Conv2d(inner_ch, c, 1, bias=False), nn.BatchNorm2d(c)) for c in ch
+        )
+
+        # ---- Spatial-aware attention (per-level depthwise gating) ----
+        self.spatial_attn = nn.ModuleList(
+            nn.Sequential(
+                nn.Conv2d(c, c, 3, padding=1, groups=c, bias=False),
+                nn.BatchNorm2d(c),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(c, c, 1, bias=False),
+                nn.BatchNorm2d(c),
+                nn.Sigmoid(),
+            )
+            for c in ch
+        )
+
+        # ---- Task-aware attention (dynamic channel gating) ----
+        reduction = 4
+        self.task_fc1 = nn.ModuleList(nn.Conv2d(c, c // reduction, 1) for c in ch)
+        self.task_fc2 = nn.ModuleList(nn.Conv2d(c // reduction, c, 1) for c in ch)
+        self.task_offset = nn.ParameterList(nn.Parameter(torch.zeros(1, c, 1, 1)) for c in ch)
+
+    def forward(self, x):
+        """Apply scale-aware, spatial-aware, and task-aware attention sequentially."""
+        mid_level = self.nl // 2
+        target_size = x[mid_level].shape[-2:]
+
+        # 1. Scale-aware attention: fuse across levels, generate per-level gating
+        projected = [self.scale_input_proj[i](xi) for i, xi in enumerate(x)]
+        resized = [F.interpolate(pi, size=target_size, mode="bilinear", align_corners=False) for pi in projected]
+        fused = sum(resized) / self.nl
+        scale_weight = self.scale_conv(fused)
+
+        x_refined = []
+        for i, xi in enumerate(x):
+            sw = F.interpolate(scale_weight, size=xi.shape[-2:], mode="bilinear", align_corners=False)
+            sw_proj = self.scale_output_proj[i](sw)
+            x_refined.append(xi + sw_proj)
+
+        # 2. Spatial-aware attention: per-level depthwise + pointwise gating (residual)
+        x_refined = [xi + self.spatial_attn[i](xi) * xi for i, xi in enumerate(x_refined)]
+
+        # 3. Task-aware attention: dynamic channel gating via SE-like global pooling
+        out = []
+        for i, xi in enumerate(x_refined):
+            gap = xi.mean(dim=[2, 3], keepdim=True)
+            attn = self.task_fc2[i](F.relu(self.task_fc1[i](gap)))
+            dyn_relu = torch.max(attn, self.task_offset[i])
+            out.append(xi * dyn_relu.sigmoid())
+
+        return out

@@ -41,6 +41,9 @@ __all__ = (
     "CBFuse",
     "CBLinear",
     "C3k2",
+    "C3k2_FasterNet",
+    "PartialConv3",
+    "FasterNetBlock",
     "C2fPSA",
     "C2PSA",
     "RepVGGDW",
@@ -1078,6 +1081,52 @@ class C3k2(C2f):
         self.m = nn.ModuleList(
             C3k(self.c, self.c, 2, shortcut, g) if c3k else Bottleneck(self.c, self.c, shortcut, g) for _ in range(n)
         )
+
+
+class PartialConv3(nn.Module):
+    """Partial convolution from FasterNet (CVPR 2023)."""
+
+    def __init__(self, dim, n_div=4):
+        """Initialize PartialConv3 with channel split ratio."""
+        super().__init__()
+        self.dim_conv = dim // n_div
+        self.dim_untouched = dim - self.dim_conv
+        self.conv = Conv(self.dim_conv, self.dim_conv, 3, 1, act=True)
+
+    def forward(self, x):
+        """Apply 3x3 convolution to a subset of channels and concatenate with untouched channels."""
+        x1, x2 = x.split((self.dim_conv, self.dim_untouched), 1)
+        return torch.cat((self.conv(x1), x2), 1)
+
+
+class FasterNetBlock(nn.Module):
+    """FasterNet block with partial convolution, MLP, and residual connection."""
+
+    def __init__(self, c, e=1.0, n_div=4):
+        """Initialize FasterNetBlock."""
+        super().__init__()
+        c_ = max(int(c * e), 1)
+        self.dw = PartialConv3(c_, n_div)
+        self.pw1 = Conv(c_, c_ * 2, 1)
+        self.pw2 = Conv(c_ * 2, c_, 1, act=False)
+
+    def forward(self, x):
+        """Forward pass with residual connection."""
+        return x + self.pw2(self.pw1(self.dw(x)))
+
+
+class C3k2_FasterNet(C2f):
+    """C3k2 with FasterNet blocks replacing Bottleneck/C3k in the backbone."""
+
+    def __init__(self, c1, c2, n=1, c3k=False, e=0.5, g=1, shortcut=True):
+        """Initialize C3k2_FasterNet module."""
+        super().__init__(c1, c2, n, shortcut, g, e)
+        if c3k:
+            self.m = nn.ModuleList(
+                nn.Sequential(FasterNetBlock(self.c), FasterNetBlock(self.c)) for _ in range(n)
+            )
+        else:
+            self.m = nn.ModuleList(FasterNetBlock(self.c) for _ in range(n))
 
 
 class C3k(C3):

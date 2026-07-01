@@ -43,6 +43,9 @@ from .block import (
     C2fPSA,
     C3Ghost,
     C3k2,
+    C3k2_FasterNet,
+    FasterNetBlock,
+    PartialConv3,
     C3x,
     CBFuse,
     CBLinear,
@@ -75,7 +78,7 @@ from .conv import (
     RepConv,
     SpatialAttention,
 )
-from .head import OBB, Classify, Detect, Pose, RTDETRDecoder, Segment, WorldDetect, v10Detect
+from .head import OBB, Classify, Detect, DyHeadDetect, Pose, RTDETRDecoder, Segment, WorldDetect, v10Detect
 from .transformer import (
     AIFI,
     MLP,
@@ -117,6 +120,9 @@ __all__ = (
     "C3",
     "C2f",
     "C3k2",
+    "C3k2_FasterNet",
+    "FasterNetBlock",
+    "PartialConv3",
     "SCDown",
     "C2fPSA",
     "C2PSA",
@@ -144,6 +150,7 @@ __all__ = (
     "OBB",
     "WorldDetect",
     "v10Detect",
+    "DyHeadDetect",
     "ImagePoolingAttn",
     "ContrastiveHead",
     "BNContrastiveHead",
